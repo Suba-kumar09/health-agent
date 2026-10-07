@@ -18,6 +18,13 @@ logger = logging.getLogger(__name__)
 ALLOWED_ORIGIN_PREFIXES = ("chrome-extension://", "moz-extension://")
 PAIRING_CODE_TTL_SECS = 300
 
+# Bounds on _drain_body (see there). Generous for a real tab event (a URL plus
+# a title) while refusing to block a handler thread on a rejected request:
+# an unauthorized caller must not be able to declare a huge Content-Length,
+# or declare one and then stall, and hold the thread open either way.
+MAX_DRAIN_BYTES = 64 * 1024
+DRAIN_TIMEOUT_SECS = 1.0
+
 
 def _generate_pairing_code() -> str:
     return "".join(random.SystemRandom().choice(string.digits) for _ in range(6))
@@ -97,6 +104,40 @@ class BrowserBridgeCollector(Collector):
                 raw = self.rfile.read(length) if length else b"{}"
                 return json.loads(raw or b"{}")
 
+            def _drain_body(self) -> None:
+                """Read and discard the request body. Must be called before
+                responding on any path that rejects a request *without* parsing
+                it, because protocol_version is HTTP/1.0 (the stdlib default),
+                so every response closes the connection -- and closing a socket
+                that still has unread received data makes the OS send a RST
+                instead of a FIN. The RST discards the response already written,
+                so the client sees a connection-aborted error (WinError 10053 on
+                Windows) instead of the status we sent. It only ever lost the
+                *reporting* of a rejection, never the rejection itself, but it
+                made the 403 arrive unreliably.
+
+                Best-effort by design: on a malformed, oversized or stalled body
+                we skip the drain and accept the RST rather than block a handler
+                thread for an unauthorized caller.
+                """
+                try:
+                    length = int(self.headers.get("Content-Length", 0))
+                except ValueError:
+                    return
+                if length <= 0 or length > MAX_DRAIN_BYTES:
+                    return
+                previous_timeout = self.connection.gettimeout()
+                try:
+                    self.connection.settimeout(DRAIN_TIMEOUT_SECS)
+                    self.rfile.read(length)
+                except OSError:  # includes socket.timeout on a stalled sender
+                    pass
+                finally:
+                    try:
+                        self.connection.settimeout(previous_timeout)
+                    except OSError:
+                        pass
+
             def _send_json(self, status: int, payload: dict) -> None:
                 body = json.dumps(payload).encode("utf-8")
                 self.send_response(status)
@@ -107,6 +148,7 @@ class BrowserBridgeCollector(Collector):
 
             def do_POST(self):  # noqa: N802 (stdlib handler naming)
                 if not self._origin_allowed():
+                    self._drain_body()
                     self._send_json(403, {"error": "origin_not_allowed"})
                     return
 
@@ -128,6 +170,7 @@ class BrowserBridgeCollector(Collector):
                     auth = self.headers.get("Authorization", "")
                     expected = collector.paired_token
                     if not expected or auth != f"Bearer {expected}":
+                        self._drain_body()
                         self._send_json(401, {"error": "auth_failed"})
                         return
                     try:
@@ -139,6 +182,7 @@ class BrowserBridgeCollector(Collector):
                     self._send_json(200, {"ok": True})
                     return
 
+                self._drain_body()
                 self._send_json(404, {"error": "not_found"})
 
         self._server = ThreadingHTTPServer((self.host, self.requested_port), Handler)

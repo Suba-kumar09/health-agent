@@ -124,3 +124,38 @@ def test_tab_event_rejected_from_non_extension_origin_even_with_valid_token(brid
 
     assert resp.status_code == 403
     assert bridge.events == []
+
+
+# A rejected request carries a body the handler never parses. Before the reject
+# paths drained it, the unread bytes turned the connection close into a RST that
+# discarded the response we had already written, so the client saw a transport
+# error instead of the status -- intermittently, and more often the larger the
+# body. A body well over any real tab event makes the race reliable enough to
+# regress on.
+_BIG_BODY = {"url": "https://example.com", "title": "x" * 20000}
+
+
+@pytest.mark.parametrize(
+    ("path", "headers", "expected_status"),
+    [
+        ("/tab-event", {"Origin": "https://evil.example"}, 403),
+        ("/pair", {"Origin": "https://evil.example"}, 403),
+        ("/nope", {"Origin": EXT_ORIGIN}, 404),
+    ],
+)
+def test_rejected_request_with_unparsed_body_still_returns_its_status(bridge, path, headers, expected_status):
+    for _ in range(25):
+        resp = httpx.post(f"{base_url(bridge)}{path}", json=_BIG_BODY, headers=headers)
+        assert resp.status_code == expected_status
+    assert bridge.events == []
+
+
+def test_tab_event_with_bad_token_and_unparsed_body_still_returns_401(bridge):
+    for _ in range(25):
+        resp = httpx.post(
+            f"{base_url(bridge)}/tab-event",
+            json=_BIG_BODY,
+            headers={"Origin": EXT_ORIGIN, "Authorization": "Bearer wrong"},
+        )
+        assert resp.status_code == 401
+    assert bridge.events == []
