@@ -9,8 +9,9 @@ An employee wellbeing/activity system with three parts:
 - **Agent** (`agent/`) — runs in the background on each employee's machine, passively observes
   keyboard/mouse intensity, the foreground app/window, workstation lock state, and (via a
   companion browser extension) the active browser tab, buffers everything locally in SQLite,
-  batch-uploads it to the server, and shows the server's wellbeing reminders as popups.
-  Offline-first by design: it must keep working and buffering with no network, and must never
+  batch-uploads it to the server, and shows the server's wellbeing reminders as popups --
+  and, through **Buddy** (`agent/voice.py` + `agent/robot.py`), speaks them aloud with a small
+  animated robot on the screen edge. Offline-first by design: it must keep working and buffering with no network, and must never
   lose or duplicate events when connectivity returns.
 - **Server** (`server/`) — FastAPI + SQLAlchemy. Ingests events, enrolls devices, generates
   LLM-written reminders (break / idle / distraction), and serves the dashboard API with
@@ -49,6 +50,10 @@ npm run build
 ```
 
 Server and agent commands run from the repo root; only the `npm` commands run inside `dashboard/`.
+
+Buddy (voice + robot) is on by default. Turn it off per-run with a `[voice]` section in
+`config.toml` (`enabled = false` silences the voice, `robot = false` keeps the voice but drops
+the on-screen robot); see `config.example.toml` for every knob.
 
 Because collector threads write to the local SQLite buffer, avoid running two `agent.main`
 instances against the same `--data-dir` at once (WAL mode tolerates concurrent readers, not
@@ -208,6 +213,38 @@ plus a `capture_mode` indicator (icon color: green=aggregate, orange=detailed, g
 This is the actual mechanism satisfying the "visible pause/stop" requirement — don't treat it
 as optional UI chrome. `show_message()` shows a reminder as a WinRT toast (falling back to the
 tray balloon) and returns whether it was shown — that bool decides the message ack.
+`record_message()` is the no-popup variant: it puts a copy in the notification center when Buddy
+has already presented the reminder, so nothing is shown twice but it can still be re-read.
+
+A **Mute Buddy** menu item appears only when `main.py` passes `on_toggle_mute`/`is_muted` (i.e.
+when Buddy is enabled). `_register_app_display_name()` writes
+`HKCU\Software\Classes\AppUserModelId\<id>\DisplayName` so Windows lists toasts as
+"Health Agent" rather than the raw AppUserModelID; it needs no admin rights and never raises.
+
+### Buddy, the voice assistant (`agent/voice.py`, `agent/robot.py`, `agent/buddy_settings.py`)
+
+Buddy only ever speaks reminders the **server** sends, so it is silent unless both the agent and
+the server are running. `create_buddy(config.voice, state_dir=data_dir)` returns `None` when
+`[voice] enabled = false`, and every call site is written for that `None`.
+
+- **`voice.py`** — speech runs on one background worker, one message at a time. `say()` returns
+  immediately, so neither the popup nor the server ack ever waits on the voice, and a speech
+  failure is logged, never raised. Windows uses the built-in SAPI engine (offline, free, via
+  pywin32), pitched up to sound robotic; every other platform gets `NullSpeaker`, which only logs.
+- **`robot.py`** — the on-screen face: a borderless, always-on-top, never-focused window
+  (`SW_SHOWNOACTIVATE` + `WS_EX_NOACTIVATE`) drawn in tkinter, so no new dependency and no image
+  files. Its background color is keyed out, so clicks on empty area fall through to the windows
+  beneath. **Tk is not thread-safe**: the window owns its own thread and every other thread talks
+  to it only by putting items on a queue the Tk thread polls. Do not touch widgets from outside.
+- **`buddy_settings.py`** — `buddy.json` in the agent's data dir, holding muted / hidden / dock
+  position so they survive a restart. Shared by the voice and robot threads, hence the lock; an
+  unreadable file means defaults, a failed save is logged rather than raised.
+
+**One reminder, one popup.** `main.py`'s message callback asks `buddy.will_present()` first: if
+Buddy is unmuted and on screen it speaks and shows its bubble, and the tray only *records* the
+text; otherwise the Windows popup shows it. Muted Buddy is completely quiet — no voice and no
+bubble — and the normal popup takes over, so a muted user still sees every reminder. The tray's
+pause sets `buddy.paused`, after which Buddy neither shows nor says anything.
 
 ## Server (`server/`)
 
@@ -235,6 +272,12 @@ tray balloon) and returns whether it was shown — that bool decides the message
   `ADMIN_SHOW_WINDOW_TITLES` (hide titles from admins), `WORKDAY_HOURS` (default 8),
   `DASHBOARD_SESSION_TTL_HOURS`, the `*_THRESHOLD_SECS` and `POLICY_*` reminder settings.
 - `admin_cli.py` — mint enrollment codes, add employees, set logins/roles.
+
+**Debugging note:** starting the server by calling `uvicorn.run(...)` yourself (rather than
+`python -m server.main`) leaves the root logger unconfigured, so Python's last-resort handler
+prints only WARNING and above. The server's own `logger.info` lines — including "Orchestrator
+scheduler started" — simply never appear, which looks exactly like the scheduler failing to
+start. Check whether the `InstanceLock` port is bound before concluding it did not run.
 
 ## Dashboard (`dashboard/`)
 
@@ -265,6 +308,10 @@ returned token. `background.js` listens on `chrome.tabs.onActivated`/`onUpdated`
   keychain state and can leak state between test runs.
 - `freezegun` is available (dev dependency) for time-dependent tests (backoff, batch pacing,
   pairing-code TTL).
+- Voice tests (`tests/test_voice.py`) drive a `_FakeSpeaker` rather than real SAPI, so the
+  suite never makes a sound; use that pattern for anything touching `VoiceAssistant`. Robot tests
+  (`tests/test_robot.py`) only exercise the pure helpers — dock geometry, bubble text, blink and
+  mouth timing, badge labels — and never open a Tk window.
 - Server tests live in `tests/server/` and use the `client` / `db_session` fixtures from
   `tests/server/conftest.py` (a temp-file SQLite DB). Tests that create login passwords use
   `hash_password(..., iterations=1000)` to stay fast.
@@ -288,6 +335,12 @@ returned token. `background.js` listens on `chrome.tabs.onActivated`/`onUpdated`
 - Admin-facing data must honor `ADMIN_SHOW_WINDOW_TITLES`: when it is off, `/v1/admin/*` returns
   no window titles, no message labels, and no distraction-message text (which usually quotes the
   title). Employees always see their own titles.
+- Buddy's Tk window is only ever touched from its own thread, through its queue. Calling a
+  widget directly from the speech worker or the scheduler will crash or hang Tk in ways that
+  surface far from the cause.
+- Whether a reminder was actually *shown* is what gets acked: `show_message()` and `say()` return
+  a bool and `main.py` acks only on `True`. Returning `True` from a path that did not really
+  present the message silently loses it, since `/v1/messages/ack` marks it delivered forever.
 - `agent/single_instance.py`'s `InstanceLock` binds a localhost port (not a lock file) to stop a
   second `agent.main`/`server.main` from running concurrently — deliberately *without*
   `SO_REUSEADDR`, since on Windows that flag lets a second process bind the same port anyway,
